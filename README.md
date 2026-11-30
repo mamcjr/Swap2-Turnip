@@ -1,5 +1,7 @@
 # turnip-swap2
 
+[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
+
 Swap2-Native's own build of Turnip, Mesa's Vulkan driver for Adreno, packed as an adrenotools zip
 (`meta.json` + `libvulkan_freedreno.so`) that the app installs like any other custom driver
 (`--es gpu_driver_zip <zip>`, `dm/gfx/vk_android/vka_driver.c`). Mesa is MIT-licensed; nothing GPL is
