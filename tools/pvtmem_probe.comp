@@ -1,0 +1,17 @@
+#version 450
+// Private-memory probe (Swap2-Turnip TU_PVTMEM_PROBE): every invocation fills a local array of WORDS words that the compiler
+// keeps in private memory (stp/ldp; indexed through a value read from the buffer, so not in registers), then reads it back.
+// Dispatched over many workgroups (TU_RUN_GROUPS) so every SP runs waves; the driver's probe then says which per-SP regions
+// of its private memory BO were written. res.v[16] counts the invocations, res.v[17] the words that read back wrong.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Result { uint v[]; } res;
+void main() {
+    uint a[WORDS];
+    uint k = res.v[1000];   // 0, unknown to the compiler
+    uint id = gl_GlobalInvocationID.x;
+    for (uint i = 0u; i < WORDS; i++) a[(i * 7u + k) % WORDS] = i ^ id;
+    uint bad = 0u;
+    for (uint i = 0u; i < WORDS; i++) { uint j = (i * 7u + k) % WORDS; if (a[j] != (i ^ id)) bad++; }
+    atomicAdd(res.v[16], 1u);
+    if (bad != 0u) atomicAdd(res.v[17], bad);
+}

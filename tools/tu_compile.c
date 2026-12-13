@@ -196,14 +196,14 @@ int main(int argc, char **argv) {
         CK(vkBeginCommandBuffer(cb, &bgi));
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-        vkCmdDispatch(cb, 1, 1, 1);
+        vkCmdDispatch(cb, getenv("TU_RUN_GROUPS") ? (uint32_t)atoi(getenv("TU_RUN_GROUPS")) : 1, 1, 1);   // (TU_RUN_GROUPS: more workgroups, e.g. for tools/pvtmem_probe.comp)
         CK(vkEndCommandBuffer(cb));
         VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
         CK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE)); CK(vkQueueWaitIdle(q));
         printf("checked %u words; wrong per 4 KiB block:", words[16]);
         for (int k = 0; k < 16; k++) printf(" %u", words[k]);
-        printf("\n");
+        printf("; word 17: %u\n", words[17]);
         return 0;
     }
     if (getenv("TU_GFX_FS")) {   // argv[2] is a vertex module: one graphics pipeline with the fragment module TU_GFX_FS (layout: both modules' bindings), dynamic rendering

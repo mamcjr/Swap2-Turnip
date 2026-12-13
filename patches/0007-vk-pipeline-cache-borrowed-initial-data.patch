@@ -1,0 +1,114 @@
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a870f..dd8f30bef6f 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -33,6 +33,20 @@
+ 
+ #include "util/blob.h"
+ #include "util/u_debug.h"
++
++/* Swap2 (Swap2-Native's Turnip, 2026-12-10; the idea from Asterwake's Turnip build): an application whose initial data for vkCreatePipelineCache
++ * stays mapped and unchanged as long as the device lives (Swap2-Native maps its cache file) chains this to VkPipelineCacheCreateInfo. Each entry
++ * is then a raw object that reads its data in place and is deserialized only when a pipeline looks it up. Loading every entry eagerly copied the
++ * whole file into the heap and made every shader in it, used by the run or not. The driver sets borrowed to VK_TRUE when it took the data this
++ * way: the application must then keep it mapped; VK_FALSE (another driver ignores the structure and leaves it as it was): the data was copied.
++ * The sType is private ('S2PC'), outside every registered range; TU_PCACHE_BORROW=0 turns it off.
++ */
++#define VK_STRUCTURE_TYPE_PIPELINE_CACHE_MAPPED_DATA_SWAP2 ((VkStructureType)0x53325043)
++typedef struct VkPipelineCacheMappedDataSWAP2 {
++   VkStructureType sType;
++   const void *pNext;
++   VkBool32 borrowed;
++} VkPipelineCacheMappedDataSWAP2;
+ #include "util/disk_cache.h"
+ #include "util/hash_table.h"
+ #include "util/set.h"
+@@ -126,6 +140,31 @@ vk_raw_data_cache_object_create(struct vk_device *device,
+    return data_obj;
+ }
+ 
++/* Swap2: a raw object whose data stays in the application's own buffer (VkPipelineCacheMappedDataSWAP2 below): only the object and its key are
++ * allocated, the data is read where it lies. Destroying it frees that one allocation, as for an ordinary raw object.
++ */
++static struct vk_raw_data_cache_object *
++vk_raw_data_cache_object_create_borrowed(struct vk_device *device,
++                                         const void *key_data, size_t key_size,
++                                         const void *data, size_t data_size)
++{
++   VK_MULTIALLOC(ma);
++   VK_MULTIALLOC_DECL(&ma, struct vk_raw_data_cache_object, data_obj, 1);
++   VK_MULTIALLOC_DECL_SIZE(&ma, char, obj_key_data, key_size);
++
++   if (!vk_multialloc_alloc(&ma, &device->alloc,
++                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
++      return NULL;
++
++   vk_pipeline_cache_object_init(device, &data_obj->base,
++                                 &vk_raw_data_cache_object_ops,
++                                 obj_key_data, key_size);
++   data_obj->data = data;
++   data_obj->data_size = data_size;
++   memcpy(obj_key_data, key_data, key_size);
++   return data_obj;
++}
++
+ static bool
+ object_keys_equal(const void *void_a, const void *void_b)
+ {
+@@ -575,7 +614,7 @@ find_ops_for_type(const struct vk_physical_device *pdevice,
+ 
+ static void
+ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
+-                       const void *data, size_t size)
++                       const void *data, size_t size, bool borrow)
+ {
+    struct blob_reader blob;
+    blob_reader_init(&blob, data, size);
+@@ -599,12 +638,22 @@ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
+       if (blob.overrun)
+          break;
+ 
+-      const struct vk_pipeline_cache_object_ops *ops =
+-         find_ops_for_type(cache->base.device->physical, type);
++      struct vk_pipeline_cache_object *object;
++      if (borrow) {
++         /* Left raw: vk_pipeline_cache_lookup_object deserializes an entry the first time a pipeline asks for it (for Turnip: the shader
++          * made and uploaded), so the entries no pipeline of the run uses cost no memory at all.
++          */
++         struct vk_raw_data_cache_object *raw =
++            vk_raw_data_cache_object_create_borrowed(cache->base.device, key_data, key_size,
++                                                     data, data_size);
++         object = raw ? vk_pipeline_cache_insert_object(cache, &raw->base) : NULL;
++      } else {
++         const struct vk_pipeline_cache_object_ops *ops =
++            find_ops_for_type(cache->base.device->physical, type);
+ 
+-      struct vk_pipeline_cache_object *object =
+-         vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
+-                                                    data, data_size, ops);
++         object = vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
++                                                             data, data_size, ops);
++      }
+ 
+       if (object == NULL) {
+          vk_pipeline_cache_log(cache, "Failed to load pipeline cache object");
+@@ -665,8 +714,18 @@ vk_pipeline_cache_create(struct vk_device *device,
+    }
+ 
+    if (cache->object_cache && pCreateInfo->initialDataSize > 0) {
++      VkPipelineCacheMappedDataSWAP2 *mapped = NULL;
++      for (const VkBaseInStructure *ext = pCreateInfo->pNext; ext != NULL; ext = ext->pNext) {
++         if (ext->sType == VK_STRUCTURE_TYPE_PIPELINE_CACHE_MAPPED_DATA_SWAP2)
++            mapped = (VkPipelineCacheMappedDataSWAP2 *)ext;
++      }
++      /* (a weak-reference cache, the driver's own, never gets the request: its objects must own what they hold) */
++      bool borrow = mapped != NULL && !cache->weak_ref &&
++                    debug_get_bool_option("TU_PCACHE_BORROW", true);
+       vk_pipeline_cache_load(cache, pCreateInfo->pInitialData,
+-                             pCreateInfo->initialDataSize);
++                             pCreateInfo->initialDataSize, borrow);
++      if (mapped != NULL)
++         mapped->borrowed = borrow;
+    }
+ 
+    return cache;

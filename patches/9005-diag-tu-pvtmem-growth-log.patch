@@ -1,0 +1,61 @@
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3118,6 +3118,13 @@
+    tu6_emit_xs_constants(cs, stage, xs, binary_iova);
+ }
+ 
++/* Swap2-Turnip diagnostic (patch 9005): which shader makes a private memory
++ * BO grow. tu_shader_create notes its SPIR-V's blake3 here (the name
++ * MESA_SPIRV_DUMP_PATH gives the module); shaders taken from a pipeline cache
++ * have none.
++ */
++static thread_local const blake3_hash *tu_pvtmem_source;
++
+ /* Swap2-Turnip patch 0014: private memory backed on first bind.
+  *
+  * Each shader keeps the private memory BO of the layout it was made with, and
+@@ -3340,6 +3347,16 @@
+          uint32_t per_sp_size = tu_pvtmem_sp_size(dev, per_fiber_size, per_wave);
+          uint32_t total_size =
+             dev->physical_device->info->num_sp_cores * per_sp_size;
++      char src[BLAKE3_HEX_LEN] = "(from a pipeline cache)";
++      if (tu_pvtmem_source)
++         _mesa_blake3_format(src, *tu_pvtmem_source);
++      mesa_logw("pvtmem: a %s private memory area of %u bytes a fiber "
++                "(%u KiB) for a %s shader that needs %u (%u instructions, "
++                "SPIR-V blake3 %s)",
++                per_wave ? "per-wave" : "per-fiber", per_fiber_size,
++                total_size / 1024,
++                _mesa_shader_stage_to_abbrev(shader->variant->type),
++                pvtmem_bytes, shader->variant->info.instrs_count, src);
+          VkResult result = tu_pvtmem_area_create(dev, total_size, &area);
+          if (result != VK_SUCCESS) {
+             mtx_unlock(&pvtmem_bo->mtx);
+@@ -3362,6 +3379,16 @@
+ 
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
+       uint32_t new_fiber_size = tu_pvtmem_fiber_size(pvtmem_bytes);
++      char src[BLAKE3_HEX_LEN] = "(from a pipeline cache)";
++      if (tu_pvtmem_source)
++         _mesa_blake3_format(src, *tu_pvtmem_source);
++      mesa_logw("pvtmem: the %s private memory BO grows from %u to %u bytes "
++                "a fiber for a %s shader that needs %u (%u instructions, "
++                "SPIR-V blake3 %s)",
++                per_wave ? "per-wave" : "per-fiber", pvtmem_bo->per_fiber_size,
++                new_fiber_size,
++                _mesa_shader_stage_to_abbrev(shader->variant->type),
++                pvtmem_bytes, shader->variant->info.instrs_count, src);
+       if (pvtmem_bo->area) {
+          tu_pvtmem_area_unref(dev, pvtmem_bo->area);
+          pvtmem_bo->area = NULL;
+@@ -4033,7 +4060,9 @@
+       break;
+    }
+ 
++   tu_pvtmem_source = nir ? &nir->info.source_blake3 : NULL;
+    VkResult result = tu_upload_shader(dev, shader);
++   tu_pvtmem_source = NULL;
+    if (result != VK_SUCCESS) {
+       vk_free(&dev->vk.alloc, shader);
+       return result;

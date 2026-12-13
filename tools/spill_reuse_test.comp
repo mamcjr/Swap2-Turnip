@@ -1,0 +1,36 @@
+#version 450
+// Spill slot reuse check (Swap2-Turnip patch 0012): many values live at once, across a loop, branches and a phase change, so that with
+// IR3_SHADER_DEBUG=spillall (property debug.mesa.ir3.shader.debug=spillall) ir3 spills nearly everything and the slots of the first
+// phase's values are reused by the second's. Its 17 words (tu_compile TU_RUN prints them) must be the same with and without spillall
+// and with IR3_SPILL_SLOT_REUSE=0 / 1. res.v[1000..1003] are 0 (the buffer is zeroed), unknown to the compiler.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Result { uint v[]; } res;
+
+uint mix32(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint k = res.v[1000], n = res.v[1001] + 37u;
+    // phase 1: 24 values, all live through a loop
+    uint a[24];
+    for (int i = 0; i < 24; i++) a[i] = mix32(id * 24u + uint(i) + k);
+    for (uint it = 0u; it < n; it++) {
+        for (int i = 0; i < 24; i++) a[i] = mix32(a[i] + a[(i + 7) % 24] + it);
+        if ((a[3] & 1u) != 0u) { for (int i = 0; i < 24; i += 2) a[i] ^= a[i + 1]; }
+        else { for (int i = 1; i < 24; i += 2) a[i] += a[i - 1] * 3u; }
+    }
+    uint s1 = 0u;
+    for (int i = 0; i < 24; i++) s1 = mix32(s1 ^ a[i]);
+    // phase 2: 24 new values, phase 1's are dead (only s1 lives on)
+    uint b[24];
+    for (int i = 0; i < 24; i++) b[i] = mix32(s1 + uint(i) * 0x9e3779b9u + res.v[1002]);
+    for (uint it = 0u; it < n / 2u + 3u; it++) {
+        for (int i = 0; i < 24; i++) b[i] = mix32(b[i] ^ b[(i + 11) % 24] ^ it);
+        if (b[5] > b[17]) { uint t = b[0]; for (int i = 0; i < 23; i++) b[i] = b[i + 1]; b[23] = t; }
+    }
+    uint s2 = s1;
+    for (int i = 0; i < 24; i++) s2 = mix32(s2 + b[i]);
+    // 16 words: one per lane group, and a checksum of all lanes in word 16
+    if (id < 16u) res.v[id] = s2;
+    atomicXor(res.v[16], mix32(s2 + id + res.v[1003]));
+}

@@ -1,0 +1,55 @@
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -12,6 +12,7 @@
+ #include "util/blob.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
++#include "util/os_misc.h"
+ #include "vk_nir.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -3138,9 +3139,8 @@
+     *
+     * To avoid this, we create private memory BOs on a per-device level with
+     * an associated private memory layout then dynamically grow them when
+-    * needed and reuse them across pipelines. Growth is done in terms of
+-    * powers of two so that we can avoid frequent reallocation of the
+-    * private memory BOs.
++    * needed and reuse them across pipelines (to the size needed, see
++    * below).
+     */
+ 
+    struct tu_pvtmem_bo *pvtmem_bo =
+@@ -3148,11 +3148,29 @@
+    mtx_lock(&pvtmem_bo->mtx);
+ 
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
++      /* Swap2-Turnip (patch 0013): grow to what the shader needs, a multiple
++       * of 512 (MEMSIZEPERITEM takes any, as gallium freedreno sizes it), not
++       * to the next power of two. Shaders keep the BO they were made with, so
++       * every step leaves a BO alive: exact steps add up to less than power-of-
++       * two steps in any order. Zelda OoT's 8704-byte compute shader took
++       * 16384 bytes a fiber, a 768 MiB per-wave BO on the A830 (beside the
++       * 384 MiB one of its 8192-byte shader), and now 8704 (408 MiB).
++       * Growing to twice the current size when that is more was tried: after
++       * the 8192-byte shader it still took 16384. TU_PVTMEM_GROW=pow2
++       * (property debug.mesa.tu.pvtmem.grow) puts back the power of two.
++       */
++      static int grow_pow2 = -1;
++      if (grow_pow2 < 0) {
++         const char *g = os_get_option("TU_PVTMEM_GROW");
++         grow_pow2 = g && !strcmp(g, "pow2");
++      }
++      uint32_t new_fiber_size = align(pvtmem_bytes, 512);
++      if (grow_pow2)
++         new_fiber_size = util_next_power_of_two(new_fiber_size);
+       if (pvtmem_bo->bo)
+          tu_bo_finish(dev, pvtmem_bo->bo);
+ 
+-      pvtmem_bo->per_fiber_size =
+-         util_next_power_of_two(align(pvtmem_bytes, 512));
++      pvtmem_bo->per_fiber_size = new_fiber_size;
+       pvtmem_bo->per_sp_size =
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,

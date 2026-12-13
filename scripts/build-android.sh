@@ -42,7 +42,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
     -Dcpp_rtti=false -Db_lto=${LTO:-false}
 fi
 t0=$(date +%s)
-ninja -C "$BUILD" src/freedreno/vulkan/libvulkan_freedreno.so
+ninja -j${NJ:-16} -C "$BUILD" src/freedreno/vulkan/libvulkan_freedreno.so
 t1=$(date +%s)
 echo "build seconds: $((t1 - t0))"
 so=$BUILD/src/freedreno/vulkan/libvulkan_freedreno.so

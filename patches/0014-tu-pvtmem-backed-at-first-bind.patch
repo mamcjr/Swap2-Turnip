@@ -1,0 +1,405 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5618,6 +5618,15 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
+ 
++   /* Swap2-Turnip patch 0014: the shaders' private memory, if not yet. */
++   for (unsigned i = 0; i < ARRAY_SIZE(pipeline->shaders); i++) {
++      VkResult result = tu_shader_back_pvtmem(cmd->device, pipeline->shaders[i]);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++   }
++
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3375,11 +3375,8 @@
+          tu_bo_finish(device, device->scratch_bos[i].bo);
+    }
+ 
+-   if (device->fiber_pvtmem_bo.bo)
+-      tu_bo_finish(device, device->fiber_pvtmem_bo.bo);
+-
+-   if (device->wave_pvtmem_bo.bo)
+-      tu_bo_finish(device, device->wave_pvtmem_bo.bo);
++   tu_pvtmem_bo_finish(device, &device->fiber_pvtmem_bo);
++   tu_pvtmem_bo_finish(device, &device->wave_pvtmem_bo);
+ 
+    tu_destroy_clear_blit_shaders(device);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -301,12 +301,27 @@
+ #define global_iova_arr(cmd, member, idx)                                    \
+    (global_iova(cmd, member) + sizeof_field(struct tu6_global, member[0]) * (idx))
+ 
++/* The private memory of one layout (per-fiber or per-wave) and size, shared
++ * by the shaders made while it was the device's largest (Swap2-Turnip patch
++ * 0014: an address range at first, memory when a command buffer binds one of
++ * those shaders; tu_shader.cc).
++ */
++struct tu_pvtmem_area;
++
+ struct tu_pvtmem_bo {
+       mtx_t mtx;
+-      struct tu_bo *bo;
++      struct tu_pvtmem_area *area;
+       uint32_t per_fiber_size, per_sp_size;
++      /* With lazy backing: one area for each size, kept for the device. */
++      struct tu_pvtmem_area *sized;
+ };
+ 
++void
++tu_pvtmem_area_unref(struct tu_device *dev, struct tu_pvtmem_area *area);
++
++void
++tu_pvtmem_bo_finish(struct tu_device *dev, struct tu_pvtmem_bo *pvtmem_bo);
++
+ struct tu_virtio_device;
+ 
+ struct tu_device
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3118,6 +3118,189 @@
+    tu6_emit_xs_constants(cs, stage, xs, binary_iova);
+ }
+ 
++/* Swap2-Turnip patch 0014: private memory backed on first bind.
++ *
++ * Each shader keeps the private memory BO of the layout it was made with, and
++ * that BO was allocated when the shader was made. A game that makes all of
++ * its pipelines ahead of time (or loads them from a pipeline cache) then
++ * holds, for good, a BO for each size its largest shaders ever needed, also
++ * where those shaders never run: in Zelda OoT's Kokiri Forest that was 768 +
++ * 384 MiB on the A830, for two compute shaders of other areas.
++ *
++ * Where the kernel can map memory into a reserved range (KGSL's virtual BOs,
++ * msm's explicit iova; has_lazy_bos, as lazily allocated device memory uses
++ * it), an area is first only that range: its address goes into the shaders'
++ * state as before, and the memory is allocated and mapped there when a
++ * command buffer first binds a shader of the area. Binding comes before any
++ * draw or dispatch that runs the shader, so its memory is there by then.
++ * Areas no command buffer binds take no memory. Then a shader takes the area
++ * of its own size, one for each layout and size: when it took the device's
++ * largest, as the BOs were shared, the order shaders were made decided which
++ * areas small shaders backed (in Kokiri a 1536-byte shader made after a
++ * 10240-byte one backed a 480 MiB area). TU_PVTMEM_LAZY=0 (property
++ * debug.mesa.tu.pvtmem.lazy) allocates at once, as before.
++ */
++struct tu_pvtmem_area {
++   uint32_t refcnt;
++   bool lazy;
++   bool backed;
++   mtx_t mtx;
++   uint64_t size;
++   uint64_t iova;
++   struct tu_sparse_vma vma;
++   struct tu_bo *bo;
++   uint32_t per_fiber_size, per_sp_size;
++   struct tu_pvtmem_area *next;   /* tu_pvtmem_bo::sized */
++};
++
++static bool
++tu_pvtmem_lazy(struct tu_device *dev)
++{
++   static int lazy_option = -1;
++   if (lazy_option < 0) {
++      const char *l = os_get_option("TU_PVTMEM_LAZY");
++      lazy_option = !(l && !strcmp(l, "0"));
++   }
++   return lazy_option && dev->physical_device->has_lazy_bos;
++}
++
++static VkResult
++tu_pvtmem_area_create(struct tu_device *dev, uint64_t size,
++                      struct tu_pvtmem_area **out)
++{
++   struct tu_pvtmem_area *area = (struct tu_pvtmem_area *)
++      vk_zalloc(&dev->vk.alloc, sizeof(*area), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!area)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   area->refcnt = 1;
++   area->size = size;
++   mtx_init(&area->mtx, mtx_plain);
++
++   VkResult result;
++   if (tu_pvtmem_lazy(dev)) {
++      area->lazy = true;
++      result = tu_sparse_vma_init(dev, &dev->vk.base, &area->vma, &area->iova,
++                                  TU_SPARSE_VMA_NONE, size, 0, 0);
++   } else {
++      result = tu_bo_init_new(dev, NULL, &area->bo, size,
++                              TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
++      if (result == VK_SUCCESS) {
++         area->iova = area->bo->iova;
++         area->backed = true;
++      }
++   }
++
++   if (result != VK_SUCCESS) {
++      mtx_destroy(&area->mtx);
++      vk_free(&dev->vk.alloc, area);
++      return result;
++   }
++
++   *out = area;
++   return VK_SUCCESS;
++}
++
++static struct tu_pvtmem_area *
++tu_pvtmem_area_ref(struct tu_pvtmem_area *area)
++{
++   p_atomic_inc(&area->refcnt);
++   return area;
++}
++
++void
++tu_pvtmem_area_unref(struct tu_device *dev, struct tu_pvtmem_area *area)
++{
++   if (p_atomic_dec_return(&area->refcnt) > 0)
++      return;
++
++   if (area->bo)
++      tu_bo_finish(dev, area->bo);
++   if (area->lazy)
++      tu_sparse_vma_finish(dev, &area->vma);
++   mtx_destroy(&area->mtx);
++   vk_free(&dev->vk.alloc, area);
++}
++
++void
++tu_pvtmem_bo_finish(struct tu_device *dev, struct tu_pvtmem_bo *pvtmem_bo)
++{
++   if (pvtmem_bo->area)
++      tu_pvtmem_area_unref(dev, pvtmem_bo->area);
++   while (pvtmem_bo->sized) {
++      struct tu_pvtmem_area *next = pvtmem_bo->sized->next;
++      tu_pvtmem_area_unref(dev, pvtmem_bo->sized);
++      pvtmem_bo->sized = next;
++   }
++}
++
++VkResult
++tu_pvtmem_area_back(struct tu_device *dev, struct tu_pvtmem_area *area)
++{
++   if (p_atomic_read(&area->backed))
++      return VK_SUCCESS;
++
++   VkResult result = VK_SUCCESS;
++   mtx_lock(&area->mtx);
++   if (!area->backed) {
++      result = tu_bo_init_new_explicit_iova(dev, &dev->vk.base, &area->bo,
++                                            area->size, 0, 0, 0,
++                                            TU_BO_ALLOC_INTERNAL_RESOURCE,
++                                            &area->vma, "pvtmem");
++      if (result == VK_SUCCESS) {
++         mesa_logw("pvtmem: a %" PRIu64 " KiB private memory area backed at "
++                   "its first bind", area->size / 1024);
++         p_atomic_set(&area->backed, true);
++      } else {
++         area->bo = NULL;
++      }
++   }
++   mtx_unlock(&area->mtx);
++   return result;
++}
++
++   /* Swap2-Turnip (patch 0013): grow to what the shader needs, a multiple
++    * of 512 (MEMSIZEPERITEM takes any, as gallium freedreno sizes it), not
++    * to the next power of two. Shaders keep the BO they were made with, so
++    * every step leaves a BO alive: exact steps add up to less than power-of-
++    * two steps in any order. Zelda OoT's 8704-byte compute shader took
++    * 16384 bytes a fiber, a 768 MiB per-wave BO on the A830 (beside the
++    * 384 MiB one of its 8192-byte shader), and now 8704 (408 MiB).
++    * Growing to twice the current size when that is more was tried: after
++    * the 8192-byte shader it still took 16384. TU_PVTMEM_GROW=pow2
++    * (property debug.mesa.tu.pvtmem.grow) puts back the power of two.
++    */
++static uint32_t
++tu_pvtmem_fiber_size(uint32_t pvtmem_bytes)
++{
++   static int grow_pow2 = -1;
++   if (grow_pow2 < 0) {
++      const char *g = os_get_option("TU_PVTMEM_GROW");
++      grow_pow2 = g && !strcmp(g, "pow2");
++   }
++   uint32_t size = align(pvtmem_bytes, 512);
++   return grow_pow2 ? util_next_power_of_two(size) : size;
++}
++
++static uint32_t
++tu_pvtmem_sp_size(struct tu_device *dev, uint32_t per_fiber_size, bool per_wave)
++{
++   uint32_t per_sp_size =
++      align(per_fiber_size * dev->physical_device->info->fibers_per_sp, 1 << 12);
++   /* a8xx gen1 (A830): per-wave slots are 128 fibers apart for 64-fiber
++    * waves too (has_pvtmem_wave128_quirk), so twice the area per SP.
++    * Measured on the A830 with a private array filled and read back over
++    * 4096 workgroups: without this, half a per-SP area more is written
++    * past the BO and 1-35 % of the words read back wrong; with it, the
++    * 6 areas are filled exactly and every word reads back. The same fix
++    * as upstream Mesa 791d6d0faf (MR 46640, QCTDD10982019).
++    */
++   if (per_wave && dev->physical_device->info->props.has_pvtmem_wave128_quirk)
++      per_sp_size *= 2;
++   return per_sp_size;
++}
++
+ static VkResult
+ tu_setup_pvtmem(struct tu_device *dev,
+                 struct tu_shader *shader,
+@@ -3147,50 +3330,54 @@
+       per_wave ? &dev->wave_pvtmem_bo : &dev->fiber_pvtmem_bo;
+    mtx_lock(&pvtmem_bo->mtx);
+ 
++   if (tu_pvtmem_lazy(dev)) {
++      /* Swap2-Turnip patch 0014: the area of this size (see tu_pvtmem_area). */
++      uint32_t per_fiber_size = tu_pvtmem_fiber_size(pvtmem_bytes);
++      struct tu_pvtmem_area *area = pvtmem_bo->sized;
++      while (area && area->per_fiber_size != per_fiber_size)
++         area = area->next;
++      if (!area) {
++         uint32_t per_sp_size = tu_pvtmem_sp_size(dev, per_fiber_size, per_wave);
++         uint32_t total_size =
++            dev->physical_device->info->num_sp_cores * per_sp_size;
++         VkResult result = tu_pvtmem_area_create(dev, total_size, &area);
++         if (result != VK_SUCCESS) {
++            mtx_unlock(&pvtmem_bo->mtx);
++            return result;
++         }
++         area->per_fiber_size = per_fiber_size;
++         area->per_sp_size = per_sp_size;
++         area->next = pvtmem_bo->sized;
++         pvtmem_bo->sized = area;
++      }
++
++      config->per_wave = per_wave;
++      config->per_fiber_size = area->per_fiber_size;
++      config->per_sp_size = area->per_sp_size;
++      shader->pvtmem_area = tu_pvtmem_area_ref(area);
++      config->iova = area->iova;
++      mtx_unlock(&pvtmem_bo->mtx);
++      return VK_SUCCESS;
++   }
++
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
+-      /* Swap2-Turnip (patch 0013): grow to what the shader needs, a multiple
+-       * of 512 (MEMSIZEPERITEM takes any, as gallium freedreno sizes it), not
+-       * to the next power of two. Shaders keep the BO they were made with, so
+-       * every step leaves a BO alive: exact steps add up to less than power-of-
+-       * two steps in any order. Zelda OoT's 8704-byte compute shader took
+-       * 16384 bytes a fiber, a 768 MiB per-wave BO on the A830 (beside the
+-       * 384 MiB one of its 8192-byte shader), and now 8704 (408 MiB).
+-       * Growing to twice the current size when that is more was tried: after
+-       * the 8192-byte shader it still took 16384. TU_PVTMEM_GROW=pow2
+-       * (property debug.mesa.tu.pvtmem.grow) puts back the power of two.
+-       */
+-      static int grow_pow2 = -1;
+-      if (grow_pow2 < 0) {
+-         const char *g = os_get_option("TU_PVTMEM_GROW");
+-         grow_pow2 = g && !strcmp(g, "pow2");
+-      }
+-      uint32_t new_fiber_size = align(pvtmem_bytes, 512);
+-      if (grow_pow2)
+-         new_fiber_size = util_next_power_of_two(new_fiber_size);
+-      if (pvtmem_bo->bo)
+-         tu_bo_finish(dev, pvtmem_bo->bo);
++      uint32_t new_fiber_size = tu_pvtmem_fiber_size(pvtmem_bytes);
++      if (pvtmem_bo->area) {
++         tu_pvtmem_area_unref(dev, pvtmem_bo->area);
++         pvtmem_bo->area = NULL;
++      }
+ 
+       pvtmem_bo->per_fiber_size = new_fiber_size;
+       pvtmem_bo->per_sp_size =
+-         align(pvtmem_bo->per_fiber_size *
+-                  dev->physical_device->info->fibers_per_sp,
+-               1 << 12);
+-      /* a8xx gen1 (A830): per-wave slots are 128 fibers apart for 64-fiber
+-       * waves too (has_pvtmem_wave128_quirk), so twice the area per SP.
+-       * Measured on the A830 with a private array filled and read back over
+-       * 4096 workgroups: without this, half a per-SP area more is written
+-       * past the BO and 1-35 % of the words read back wrong; with it, the
+-       * 6 areas are filled exactly and every word reads back. The same fix
+-       * as upstream Mesa 791d6d0faf (MR 46640, QCTDD10982019).
+-       */
+-      if (per_wave && dev->physical_device->info->props.has_pvtmem_wave128_quirk)
+-         pvtmem_bo->per_sp_size *= 2;
++         tu_pvtmem_sp_size(dev, pvtmem_bo->per_fiber_size, per_wave);
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 
+-      VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,
+-                                       TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
++      VkResult result = tu_pvtmem_area_create(dev, total_size,
++                                              &pvtmem_bo->area);
+       if (result != VK_SUCCESS) {
++         pvtmem_bo->per_fiber_size = 0;
++         pvtmem_bo->per_sp_size = 0;
+          mtx_unlock(&pvtmem_bo->mtx);
+          return result;
+       }
+@@ -3200,8 +3387,8 @@
+    config->per_fiber_size = pvtmem_bo->per_fiber_size;
+    config->per_sp_size = pvtmem_bo->per_sp_size;
+ 
+-   shader->pvtmem_bo = tu_bo_get_ref(pvtmem_bo->bo);
+-   config->iova = shader->pvtmem_bo->iova;
++   shader->pvtmem_area = tu_pvtmem_area_ref(pvtmem_bo->area);
++   config->iova = pvtmem_bo->area->iova;
+ 
+    mtx_unlock(&pvtmem_bo->mtx);
+ 
+@@ -4278,8 +4465,8 @@
+    tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+    pthread_mutex_unlock(&dev->pipeline_mutex);
+ 
+-   if (shader->pvtmem_bo)
+-      tu_bo_finish(dev, shader->pvtmem_bo);
++   if (shader->pvtmem_area)
++      tu_pvtmem_area_unref(dev, shader->pvtmem_area);
+ 
+    if (shader->variant)
+       ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -68,7 +68,7 @@
+ 
+    struct tu_suballoc_bo bo;
+    struct tu_cs cs;
+-   struct tu_bo *pvtmem_bo;
++   struct tu_pvtmem_area *pvtmem_area;
+ 
+    struct tu_draw_state state;
+    struct tu_draw_state safe_const_state;
+@@ -275,4 +275,18 @@
+ tu_shader_destroy(struct tu_device *dev,
+                   struct tu_shader *shader);
+ 
++/* Swap2-Turnip patch 0014: give the shader's private memory area its memory,
++ * if it has none yet; called when a command buffer binds the shader.
++ */
++VkResult
++tu_pvtmem_area_back(struct tu_device *dev, struct tu_pvtmem_area *area);
++
++static inline VkResult
++tu_shader_back_pvtmem(struct tu_device *dev, const struct tu_shader *shader)
++{
++   if (!shader || !shader->pvtmem_area)
++      return VK_SUCCESS;
++   return tu_pvtmem_area_back(dev, shader->pvtmem_area);
++}
++
+ #endif /* TU_SHADER_H */

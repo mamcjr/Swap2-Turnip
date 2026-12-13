@@ -1,0 +1,80 @@
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -563,6 +563,17 @@
+        * predt/predf and prede).
+        */
+       bool QCTDD11183148_alias_pred : 1;
++      /* On A830 indexed draws with a lot of degenerate primitives (triangles or
++       * lines where two indices are equal) can cause a GPC fault: it happens
++       * once about 32768 of such primitives are processed without the
++       * WFI in between, while earlier draws are still being
++       * rasterized and no visibility stream is used. The count accumulates
++       * over draws and instances, and indirect draws are affected too.
++       *
++       * The fault happens only when HW itself discards such primitives early.
++       * The workaround is needed only with KGSL.
++       */
++      bool QCTDD11454083_indexed_draw_degenerate_prims : 1;
+       /* Whether r8g8 UBWC fast-clear work correctly. */
+       bool QCTDD12766770_r8g8_fc_alignment : 1;
+       /* When there is a main shader with single ALU instruction
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -50,6 +50,7 @@
+     "QCTDD10789828": "no_a0_ep",
+     "QCTDD11147232": "alias_mova",
+     "QCTDD11183148": "alias_pred",
++    "QCTDD11454083": "indexed_draw_degenerate_prims",
+     "QCTDD12766770": "r8g8_fc_alignment",
+     "QCTDD13523866": "dummy_alu",
+ }
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1522,7 +1522,8 @@
+         GPUId(chip_id=0x44050001, name="Adreno (TM) 830"), # KGSL
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1],
++        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1,
++         GPUProps(QCTDD11454083 = True)],
+         num_ccu = 6,
+         num_slices = 3,
+         tile_align_w = 96,
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1748,6 +1748,13 @@
+       device->dev_info = info;
+       device->info = &device->dev_info;
+ 
++      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix. */
++      if (!is_kgsl(instance))
++         device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
++      /* Swap2-Turnip: TU_DEGEN_PRIMS_WA=0 leaves the workaround out (A/B). */
++      if (os_get_option("TU_DEGEN_PRIMS_WA") && !atoi(os_get_option("TU_DEGEN_PRIMS_WA")))
++         device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
++
+       device->usable_gmem_size_gmem =
+          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
+                                      &device->config_gmem,
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3545,8 +3545,18 @@
+ 
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+ 
++   /* QCTDD11454083: with LINES the PC passes degenerate triangles down the
++    * pipeline, where they are rejected as any other zero-area primitive,
++    * instead of discarding them itself (upstream Mesa e9532f4a05).
++    */
++   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
++   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
++       FD_QUIRK(cs->device->physical_device->info,
++                QCTDD11454083_indexed_draw_degenerate_prims))
++      pc_polygon_mode = POLYMODE6_LINES;
++
+    tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
+ 
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));

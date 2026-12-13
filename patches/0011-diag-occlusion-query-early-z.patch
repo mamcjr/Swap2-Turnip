@@ -1,0 +1,29 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-12-12 02:51:20.857752360 -0300
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-12-12 02:51:25.809748530 -0300
+@@ -9,6 +9,8 @@
+ 
+ #include "tu_cmd_buffer.h"
+ 
++#include "util/os_misc.h"
++
+ #include "vk_common_entrypoints.h"
+ #include "vk_log.h"
+ #include "vk_render_pass.h"
+@@ -8300,8 +8302,16 @@
+    /* "EARLY_Z + discard" would yield incorrect occlusion query result,
+     * since Vulkan expects occlusion query to happen after fragment shader.
+     */
++   /* Swap2-Turnip diagnostic: TU_OQ_EARLY_Z=1 leaves this out, to measure
++    * what it costs a game that counts samples around every draw (the count
++    * then includes fragments the shader discards).
++    */
++   static int oq_early_z = -1;
++   if (oq_early_z < 0)
++      oq_early_z = os_get_option("TU_OQ_EARLY_Z") &&
++                   atoi(os_get_option("TU_OQ_EARLY_Z")) != 0;
+    if (zmode == A6XX_EARLY_Z && fs_kill_fragments &&
+-       cmd->state.occlusion_query_may_be_running)
++       cmd->state.occlusion_query_may_be_running && !oq_early_z)
+       zmode = A6XX_EARLY_Z_LATE_Z;
+ 
+    VkCompareOp compare_op =
