@@ -1,7 +1,8 @@
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index bae6029c11b..5ce86690c2a 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -5618,6 +5618,15 @@
+@@ -5718,6 +5718,15 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
     VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
  
@@ -18,9 +19,10 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        cmd->state.shaders[MESA_SHADER_COMPUTE] =
           pipeline->shaders[MESA_SHADER_COMPUTE];
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d735338ca9b..ec0d13a3536 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -3375,11 +3375,8 @@
+@@ -3409,11 +3409,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
           tu_bo_finish(device, device->scratch_bos[i].bo);
     }
  
@@ -35,9 +37,10 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     tu_destroy_clear_blit_shaders(device);
  
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0ef3a06d6df..94e98ecee3f 100644
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
-@@ -301,12 +301,27 @@
+@@ -298,12 +298,27 @@ struct tu6_global
  #define global_iova_arr(cmd, member, idx)                                    \
     (global_iova(cmd, member) + sizeof_field(struct tu6_global, member[0]) * (idx))
  
@@ -67,9 +70,10 @@ diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
  
  struct tu_device
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 53259fe2dd4..beaae7cb5b3 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -3118,6 +3118,189 @@
+@@ -3134,6 +3134,181 @@ tu6_emit_variant(struct tu_cs *cs,
     tu6_emit_xs_constants(cs, stage, xs, binary_iova);
  }
  
@@ -243,15 +247,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
 +{
 +   uint32_t per_sp_size =
 +      align(per_fiber_size * dev->physical_device->info->fibers_per_sp, 1 << 12);
-+   /* a8xx gen1 (A830): per-wave slots are 128 fibers apart for 64-fiber
-+    * waves too (has_pvtmem_wave128_quirk), so twice the area per SP.
-+    * Measured on the A830 with a private array filled and read back over
-+    * 4096 workgroups: without this, half a per-SP area more is written
-+    * past the BO and 1-35 % of the words read back wrong; with it, the
-+    * 6 areas are filled exactly and every word reads back. The same fix
-+    * as upstream Mesa 791d6d0faf (MR 46640, QCTDD10982019).
-+    */
-+   if (per_wave && dev->physical_device->info->props.has_pvtmem_wave128_quirk)
++   if (per_wave && FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))
 +      per_sp_size *= 2;
 +   return per_sp_size;
 +}
@@ -259,7 +255,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  static VkResult
  tu_setup_pvtmem(struct tu_device *dev,
                  struct tu_shader *shader,
-@@ -3147,50 +3330,54 @@
+@@ -3163,42 +3338,54 @@ tu_setup_pvtmem(struct tu_device *dev,
        per_wave ? &dev->wave_pvtmem_bo : &dev->fiber_pvtmem_bo;
     mtx_lock(&pvtmem_bo->mtx);
  
@@ -309,32 +305,23 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
 -      if (grow_pow2 < 0) {
 -         const char *g = os_get_option("TU_PVTMEM_GROW");
 -         grow_pow2 = g && !strcmp(g, "pow2");
--      }
++      uint32_t new_fiber_size = tu_pvtmem_fiber_size(pvtmem_bytes);
++      if (pvtmem_bo->area) {
++         tu_pvtmem_area_unref(dev, pvtmem_bo->area);
++         pvtmem_bo->area = NULL;
+       }
 -      uint32_t new_fiber_size = align(pvtmem_bytes, 512);
 -      if (grow_pow2)
 -         new_fiber_size = util_next_power_of_two(new_fiber_size);
 -      if (pvtmem_bo->bo)
 -         tu_bo_finish(dev, pvtmem_bo->bo);
-+      uint32_t new_fiber_size = tu_pvtmem_fiber_size(pvtmem_bytes);
-+      if (pvtmem_bo->area) {
-+         tu_pvtmem_area_unref(dev, pvtmem_bo->area);
-+         pvtmem_bo->area = NULL;
-+      }
  
        pvtmem_bo->per_fiber_size = new_fiber_size;
        pvtmem_bo->per_sp_size =
 -         align(pvtmem_bo->per_fiber_size *
 -                  dev->physical_device->info->fibers_per_sp,
 -               1 << 12);
--      /* a8xx gen1 (A830): per-wave slots are 128 fibers apart for 64-fiber
--       * waves too (has_pvtmem_wave128_quirk), so twice the area per SP.
--       * Measured on the A830 with a private array filled and read back over
--       * 4096 workgroups: without this, half a per-SP area more is written
--       * past the BO and 1-35 % of the words read back wrong; with it, the
--       * 6 areas are filled exactly and every word reads back. The same fix
--       * as upstream Mesa 791d6d0faf (MR 46640, QCTDD10982019).
--       */
--      if (per_wave && dev->physical_device->info->props.has_pvtmem_wave128_quirk)
+-      if (per_wave && FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))
 -         pvtmem_bo->per_sp_size *= 2;
 +         tu_pvtmem_sp_size(dev, pvtmem_bo->per_fiber_size, per_wave);
        uint32_t total_size =
@@ -350,7 +337,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
           mtx_unlock(&pvtmem_bo->mtx);
           return result;
        }
-@@ -3200,8 +3387,8 @@
+@@ -3208,8 +3395,8 @@ tu_setup_pvtmem(struct tu_device *dev,
     config->per_fiber_size = pvtmem_bo->per_fiber_size;
     config->per_sp_size = pvtmem_bo->per_sp_size;
  
@@ -361,9 +348,9 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     mtx_unlock(&pvtmem_bo->mtx);
  
-@@ -4278,8 +4465,8 @@
+@@ -4288,8 +4475,8 @@ tu_shader_destroy(struct tu_device *dev,
     tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
-    pthread_mutex_unlock(&dev->pipeline_mutex);
+    mtx_unlock(&dev->pipeline_mutex);
  
 -   if (shader->pvtmem_bo)
 -      tu_bo_finish(dev, shader->pvtmem_bo);
@@ -373,9 +360,10 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
     if (shader->variant)
        ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
 diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index e729d44d4a0..c376a9e12cb 100644
 --- a/src/freedreno/vulkan/tu_shader.h
 +++ b/src/freedreno/vulkan/tu_shader.h
-@@ -68,7 +68,7 @@
+@@ -68,7 +68,7 @@ struct tu_shader
  
     struct tu_suballoc_bo bo;
     struct tu_cs cs;
@@ -384,7 +372,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
  
     struct tu_draw_state state;
     struct tu_draw_state safe_const_state;
-@@ -275,4 +275,18 @@
+@@ -275,4 +275,18 @@ void
  tu_shader_destroy(struct tu_device *dev,
                    struct tu_shader *shader);
  

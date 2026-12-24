@@ -1,0 +1,155 @@
+diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
+index c3542897556..3c98bed5fce 100644
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -5,6 +5,8 @@
+ 
+ #include "ir3.h"
+ #include "ir3_nir.h"
++#include "util/log.h"
++#include "util/u_debug.h"
+ #include "util/ralloc.h"
+ 
+ /* Lower several macro-instructions needed for shader subgroup support that
+@@ -807,6 +809,39 @@ shuffle_to_uniform(nir_builder *b, nir_intrinsic_op op, struct nir_def *val,
+  *    }
+  * }
+  */
++/* Swap2-Turnip: make_shuffle_uniform's loop reading by absolute lane, for an
++ * index of few distinct values (shuffle_index_few_values): one pass per value.
++ */
++static nir_def *
++make_shuffle_by_lane(nir_builder *b, nir_def *val, nir_def *index)
++{
++   nir_variable *done =
++      nir_local_variable_create(b->impl, glsl_bool_type(), "done");
++   nir_store_var(b, done, nir_imm_false(b), 1);
++   nir_variable *result =
++      nir_local_variable_create(b->impl, glsl_type_for_def(val), "result");
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *next_index = nir_read_invocation_cond_ir3(
++         b, index->bit_size, index, nir_inot(b, nir_load_var(b, done)));
++      next_index->divergent = false;
++      nir_def *read = nir_read_invocation(b, val, next_index);
++
++      nir_if *nif = nir_push_if(b, nir_ieq(b, index, next_index));
++      {
++         nir_store_var(b, result, read, 1);
++         nir_store_var(b, done, nir_imm_true(b), 1);
++      }
++      nir_pop_if(b, nif);
++
++      nir_break_if(b, nir_vote_all(b, 1, nir_load_var(b, done)));
++   }
++   nir_pop_loop(b, loop);
++
++   return nir_load_var(b, result);
++}
++
+ static nir_def *
+ make_shuffle_uniform(nir_builder *b, nir_def *val, nir_def *index,
+                      nir_intrinsic_op op)
+@@ -838,6 +873,72 @@ make_shuffle_uniform(nir_builder *b, nir_def *val, nir_def *index,
+    return nir_load_var(b, result);
+ }
+ 
++/* Swap2-Turnip: whether a shuffle's absolute source lane takes only a few
++ * values across the subgroup, so that reading by absolute lane (a movs with a
++ * uniform lane, one pass per distinct value) beats reading by relative offset
++ * (a shfl, one pass per distinct offset). That is the case when the index is
++ * made of dynamically uniform values and of the invocation index masked down to
++ * a few bits, through operations that keep the count of distinct values within
++ * the product of their operands' counts: a broadcast from a lane chosen per
++ * 32-lane half, (lane & 0x60) | src, which the translator makes of NVIDIA's
++ * SHFL.IDX from a warp-uniform lane. *bits is the log2 of the bound so far.
++ */
++static bool
++shuffle_index_few_values(nir_scalar s, unsigned *bits, unsigned depth)
++{
++   if (!s.def->divergent)
++      return true;
++   if (depth > 8 || !nir_scalar_is_alu(s))
++      return false;
++
++   nir_op op = nir_scalar_alu_op(s);
++   if (op == nir_op_iand) {
++      for (unsigned i = 0; i < 2; i++) {
++         nir_scalar c = nir_scalar_chase_alu_src(s, i);
++         nir_scalar o = nir_scalar_chase_alu_src(s, 1 - i);
++         if (!nir_scalar_is_const(c))
++            continue;
++         if (nir_scalar_is_intrinsic(o) &&
++             nir_scalar_intrinsic_op(o) == nir_intrinsic_load_subgroup_invocation) {
++            *bits += util_bitcount(nir_scalar_as_uint(c) & 0x7f);
++            return true;
++         }
++         /* x & C with C of few bits: at most 2^bits(C) values whatever x is */
++         if (util_bitcount(nir_scalar_as_uint(c)) <= 2) {
++            *bits += util_bitcount(nir_scalar_as_uint(c));
++            return true;
++         }
++      }
++   }
++
++   switch (op) {
++   case nir_op_mov:
++   case nir_op_ior:
++   case nir_op_ixor:
++   case nir_op_iand:
++   case nir_op_iadd:
++   case nir_op_isub:
++   case nir_op_ishl:
++   case nir_op_ushr:
++   case nir_op_ishr:
++   case nir_op_imul:
++   case nir_op_u2u8:
++   case nir_op_u2u16:
++   case nir_op_u2u32:
++   case nir_op_i2i16:
++   case nir_op_i2i32:
++   case nir_op_bcsel:
++      for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++) {
++         if (!shuffle_index_few_values(nir_scalar_chase_alu_src(s, i), bits,
++                                       depth + 1))
++            return false;
++      }
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static nir_def *
+ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
+ {
+@@ -846,6 +947,21 @@ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
+    nir_def *index = intrin->src[1].ssa;
+ 
+    if (intrin->intrinsic == nir_intrinsic_shuffle) {
++      const struct ir3_shader *shader = data;
++      unsigned bits = 0;
++      bool few = shader->compiler->info->props.has_movs &&
++                 shuffle_index_few_values(nir_get_scalar(index, 0), &bits, 0) &&
++                 bits <= 2;
++      if (debug_get_bool_option("IR3_SHUFFLE_LOG", false)) {
++         char *str = nir_instr_as_str(nir_def_instr(index), NULL);
++         mesa_logw("ir3 shuffle (%s): index %s (%u bits): %s",
++                   mesa_shader_stage_name(b->shader->info.stage),
++                   few ? "few values" : "any lane", bits, str);
++         ralloc_free(str);
++      }
++      if (few)
++         return make_shuffle_by_lane(b, val, index);
++
+       /* The hw only does relative shuffles/rotates so transform shuffle(val, x)
+        * into rotate(val, x - gl_SubgroupInvocationID) which is valid since we
+        * make sure to only use it with uniform indices.
+@@ -874,5 +990,5 @@ ir3_nir_lower_shuffle(nir_shader *nir, struct ir3_shader *shader)
+ 
+    nir_divergence_analysis(nir);
+    return nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
+-                                        NULL);
++                                        shader);
+ }

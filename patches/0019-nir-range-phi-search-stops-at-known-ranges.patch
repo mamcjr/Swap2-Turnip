@@ -1,0 +1,208 @@
+Swap2-Turnip 0019: nir/range_analysis: the phi search stops at values whose range is known
+
+What: get_phi_query gathers a loop header phi's sources with
+search_phi_bcsel, which walks through every phi and bcsel below it. It never
+looked at range_ht, so it walked again through values whose range was already
+known, other loops' header phis included, once for every loop header phi.
+In shaders with many loop-carried values (the shader chain's translated
+Ampere code: Ocarina of Time's mesh compute shaders have ~3,900 phis and
+~1,300 bcsel) a pass made ~49,000 search calls for ~5,200 phis and bcsel,
+up to 349 for one query. Now a value with a final entry in range_ht is a
+source like any other (its range covers what a walk through it would find).
+A loop header phi whose query is still in progress only has its
+cycle-resolving value there, so the open ones are kept on a stack in
+analysis_state (queries finish in the reverse order they start in) and are
+still walked through; the root's cycle-resolving value is inserted after its
+search. The walk falls to ~4 calls a query.
+
+Base: Mesa da3f9ea9b1. Does not apply on 2648b2059f (v0.1.2), whose
+range analysis is older.
+
+Checked offline (NIR built natively on the Mac, ir3_optimize_loop's passes
+on the chain 56169c5a249b libraries): the final NIR is byte-identical on
+2,200 modules (Ocarina of Time: 21 of its slowest, all 500 mesh compute
+modules, 497 random; 250 random keys each of DK Bananza, Mario Kart World,
+Hyrule Warriors and Pokopia). nir_opt_uub: -27% on the slowest Ocarina of
+Time modules, -16% over its mesh compute modules, the same elsewhere. On the
+POCO F7 Ultra (same test binary, prime cores, interleaved, median of 3):
+nir_opt_uub -27%, the whole optimize loop -6.6% on the slowest modules.
+Reserving uub_ht at impl->ssa_alloc was faster on the Mac but 7% slower on
+the phone, so it is not part of this.
+
+---
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+index 0344c2b060f..995055956fb 100644
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -45,6 +45,11 @@ struct analysis_state {
+    struct util_dynarray query_stack;
+    struct util_dynarray result_stack;
+ 
++   /* Keys of the loop header phis whose queries are in progress: their entry
++    * in range_ht is only the value that resolves cycles (see get_phi_query).
++    */
++   struct util_dynarray open_phis;
++
+    size_t query_size;
+    size_t result_size;
+    uint32_t (*get_key)(struct analysis_query *q);
+@@ -111,6 +116,7 @@ perform_analysis(struct analysis_state *state, void *final_result)
+    memcpy(final_result, state->result_stack.data, state->result_size);
+    util_dynarray_fini(&state->query_stack);
+    util_dynarray_fini(&state->result_stack);
++   util_dynarray_fini(&state->open_phis);
+ }
+ 
+ static fp_class_mask
+@@ -1430,6 +1436,7 @@ nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+    state.range_ht = fp_state;
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
++   util_dynarray_init(&state.open_phis, NULL);
+    state.query_size = sizeof(struct fp_query);
+    state.result_size = sizeof(fp_class_mask);
+    state.get_key = &get_fp_key;
+@@ -1505,15 +1512,30 @@ get_phi_scalar_key(nir_scalar scalar)
+    return ((scalar.def->index + 1) << shift_amount) | scalar.comp;
+ }
+ 
++struct analysis_state;
++static bool
++has_final_range(struct analysis_state *state, nir_scalar scalar);
++
+ /* recursively gather at most "buf_size" phi/bcsel sources */
+ static unsigned
+-search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
++search_phi_bcsel(struct analysis_state *state, nir_scalar scalar, nir_scalar *buf,
++                 unsigned buf_size, struct set *visited)
+ {
+    bool found = true;
+    _mesa_set_search_or_add(visited, (const void *)(uintptr_t)get_phi_scalar_key(scalar), &found);
+    if (found)
+       return 0;
+ 
++   /* A phi or bcsel whose range is already known is a source like any other:
++    * its range covers all the sources a walk through it would gather. Walking
++    * through such values again for every loop header phi made this search
++    * quadratic in shaders with many loop-carried values.
++    */
++   if (has_final_range(state, scalar)) {
++      buf[0] = scalar;
++      return 1;
++   }
++
+    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
+       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
+       unsigned num_sources_left = exec_list_length(&phi->srcs);
+@@ -1521,7 +1543,7 @@ search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct s
+          unsigned total_added = 0;
+          nir_foreach_phi_src(src, phi) {
+             num_sources_left--;
+-            unsigned added = search_phi_bcsel(nir_scalar_resolved(src->src.ssa, scalar.comp),
++            unsigned added = search_phi_bcsel(state, nir_scalar_resolved(src->src.ssa, scalar.comp),
+                                               buf + total_added, buf_size - num_sources_left, visited);
+             assert(added <= buf_size);
+             buf_size -= added;
+@@ -1538,9 +1560,9 @@ search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct s
+          nir_scalar src1 = nir_scalar_chase_alu_src(scalar, 1);
+          nir_scalar src2 = nir_scalar_chase_alu_src(scalar, 2);
+ 
+-         unsigned added = search_phi_bcsel(src1, buf, buf_size - 1, visited);
++         unsigned added = search_phi_bcsel(state, src1, buf, buf_size - 1, visited);
+          buf_size -= added;
+-         added += search_phi_bcsel(src2, buf + added, buf_size, visited);
++         added += search_phi_bcsel(state, src2, buf + added, buf_size, visited);
+          return added;
+       }
+    }
+@@ -1628,6 +1650,30 @@ scalar_insert(void *table, uint32_t key, const void *_value)
+    _mesa_hash_table_insert(ht, (void *)(uintptr_t)key, (void *)(uintptr_t)value);
+ }
+ 
++static bool
++has_final_range(struct analysis_state *state, nir_scalar scalar)
++{
++   if (nir_scalar_is_const(scalar))
++      return false;
++
++   struct scalar_query q = { .scalar = scalar };
++   uint32_t key = state->get_key(&q.head);
++   if (key == UINT32_MAX)
++      return false;
++
++   uint64_t value[4];
++   assert(state->result_size <= sizeof(value));
++   if (!state->lookup(state->range_ht, key, value))
++      return false;
++
++   /* An open loop header phi only has its cycle-resolving value. */
++   util_dynarray_foreach(&state->open_phis, uint32_t, open_key) {
++      if (*open_key == key)
++         return false;
++   }
++   return true;
++}
++
+ static void
+ get_phi_query(struct analysis_state *state, struct scalar_query q, void *result, const void *src,
+               void (*combine)(const void *, const void *, void *), const void *safe_value)
+@@ -1641,20 +1687,31 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, void *result,
+       memcpy(result, src, state->result_size);
+       for (unsigned i = 1; i < q.head.pushed_queries; i++)
+          combine(result, (const char *)src + (i * state->result_size), result);
++
++      /* Queries finish in the reverse order they start in. */
++      uint32_t key = get_scalar_key(&q.head);
++      if (util_dynarray_num_elements(&state->open_phis, uint32_t) &&
++          *util_dynarray_top_ptr(&state->open_phis, uint32_t) == key)
++         (void)util_dynarray_pop(&state->open_phis, uint32_t);
+       return;
+    }
+ 
+    nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
+    if (!prev || prev->type == nir_cf_node_block) {
+-      /* Resolve cycles by inserting safe_value into range_ht. */
+-      state->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
+-
+       struct set visited;
+       _mesa_pointer_set_init(&visited, NULL);
+       nir_scalar defs[64];
+-      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, &visited);
++      unsigned def_count = search_phi_bcsel(state, q.scalar, defs, 64, &visited);
+       _mesa_set_fini(&visited, NULL);
+ 
++      /* Resolve cycles by inserting safe_value into range_ht. This comes
++       * after the search, which must not take it for this phi's range.
++       */
++      uint32_t key = get_scalar_key(&q.head);
++      state->insert(state->range_ht, key, safe_value);
++      if (def_count)
++         util_dynarray_append(&state->open_phis, key);
++
+       for (unsigned i = 0; i < def_count; i++)
+          push_scalar_query(state, defs[i]);
+    } else {
+@@ -2316,6 +2373,7 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
+    state.range_ht = range_ht;
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
++   util_dynarray_init(&state.open_phis, NULL);
+    state.query_size = sizeof(struct scalar_query);
+    state.result_size = sizeof(uint32_t);
+    state.get_key = &get_uub_scalar_key;
+@@ -2871,6 +2929,7 @@ nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+    state.range_ht = numlsb_ht;
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
++   util_dynarray_init(&state.open_phis, NULL);
+    state.query_size = sizeof(struct scalar_query);
+    state.result_size = sizeof(uint32_t);
+    state.get_key = &get_scalar_key;
+@@ -3310,6 +3369,7 @@ nir_analyze_signed_range(nir_signed_range_state *range_state,
+    state.range_ht = range_state;
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
++   util_dynarray_init(&state.open_phis, NULL);
+    state.query_size = sizeof(struct scalar_query);
+    state.result_size = sizeof(nir_signed_range);
+    state.get_key = &get_scalar_key;

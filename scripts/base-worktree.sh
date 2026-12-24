@@ -6,7 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/env.sh"
 cd "$TS/mesa"
 git diff > /mnt/d/Projetos/Jogos/Android/turnip-swap2/patches/0001-ir3-spill-sparse-next-use.patch
-[ -d "$TS/mesa-base" ] || git worktree add -q --detach "$TS/mesa-base" 2648b2059f
+[ -d "$TS/mesa-base" ] || git worktree add -q --detach "$TS/mesa-base" da3f9ea9b1
+git -C "$TS/mesa-base" checkout -q --detach da3f9ea9b1   # a worktree made for an older base moves to this one
 B=$TS/build-host-base
 if [ ! -f "$B/build.ninja" ]; then
   CC=clang CXX=clang++ meson setup "$B" "$TS/mesa-base" \

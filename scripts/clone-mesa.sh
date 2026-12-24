@@ -7,7 +7,7 @@ if [ ! -d mesa/.git ]; then
   git clone --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git mesa
 fi
 cd mesa
-git checkout -q 2648b2059f
+git checkout -q da3f9ea9b1
 git log -1 --format='%H %cd %s' 
 git describe --tags --always 2>/dev/null || true
 du -sh .git . 
