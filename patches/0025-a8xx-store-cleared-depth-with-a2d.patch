@@ -1,0 +1,42 @@
+Swap2-Turnip 0025: tu/a8xx: store a cleared depth attachment with the 2D engine
+
+What: on the A8xx, a depth or stencil attachment that a render pass clears is
+stored from tile memory with the 2D engine, the path Mesa already has for
+unaligned stores, instead of the CCU resolve event.
+
+Origin: own work.
+
+Base: Mesa da3f9ea9b1 with the shipping patches.
+
+Why: Street Fighter 6 in Swap2-Native on an Adreno 830 (POCO F7 Ultra) showed
+thin pieces of the character at places it had left, in bursts. The driver was
+made to use tiled rendering for one kind of pass at a time: only the 768x432
+D32S8 depth pass, cleared at its start and stored, brings the pieces. Its event
+store now and then leaves out blocks that this frame only cleared, so system
+memory keeps the depth of an earlier frame there. The hardware's rule for
+leaving them out is not known.
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -6156,6 +6156,20 @@
+     */
+    if (iview->image->vk.create_flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+       return false;
++
++   /* On an A830, storing a depth attachment the render pass cleared leaves
++    * blocks out now and then: the ones that only have the clear in this pass
++    * and had a few pixels drawn in an earlier frame keep the earlier depth in
++    * system memory. Seen with D32S8, with and without UBWC. Flushes around the
++    * event, storing twice, a plain STORE in place of STORE_AND_CLEAR and other
++    * buffer IDs change nothing. GMEM itself is right, as the A2D store shows,
++    * so use that one.
++    */
++   const struct tu_render_pass_attachment *att =
++      &cmd->state.pass->attachments[a];
++   if (phys_dev->info->chip >= A8XX && att->clear_mask &&
++       vk_format_is_depth_or_stencil(att->format))
++      return true;
+ 
+    for (unsigned i = 0; i < render_area_count; i++) {
+       const VkRect2D *render_area = &cmd->state.render_areas[i];

@@ -8,7 +8,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 P=$(cd "$here/../patches" && pwd)
 BASE=da3f9ea9b1
-REL="0001 0002 0004 0005c 0007 0010 0012 0013 0014 0019"   # 0001 0002 0004 and build-release.sh's REL
+REL="0001 0002 0004 0005c 0007 0010 0012 0013 0014 0019 0024 0025"   # 0001 0002 0004 and build-release.sh's REL
 NAME=${1:-Swap2-Turnip}
 NDK=${NDK:-$HOME/Library/Android/sdk/ndk/30.0.16248370}
 TC=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin
